@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readdirSync } from 'node:fs'
-import { basename, join, relative, resolve } from 'node:path'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import {
   detectPackageManager,
   installCommand,
@@ -34,6 +34,23 @@ export const findNodeModules = (root, depth = 3) => {
 }
 
 /**
+ * In a git worktree (or a submodule) `.git` is a file pointing at a git directory elsewhere on the
+ * host, which does not exist in the container, so every git command there fails, including a
+ * package manager fetching a git dependency. Returns the host directory to mount at the same path
+ * so the pointer resolves.
+ */
+export const externalGitDir = (root) => {
+  const dotGit = join(root, '.git')
+  if (!existsSync(dotGit) || statSync(dotGit).isDirectory()) return undefined
+  const pointer = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, 'utf8'))?.[1]?.trim()
+  if (!pointer) return undefined
+  const gitDir = isAbsolute(pointer) ? pointer : resolve(root, pointer)
+  const commonFile = join(gitDir, 'commondir')
+  const common = existsSync(commonFile) ? resolve(gitDir, readFileSync(commonFile, 'utf8').trim()) : gitDir
+  return relative(root, common).startsWith('..') || isAbsolute(relative(root, common)) ? common : undefined
+}
+
+/**
  * Builds the `docker run` that reproduces CI: the image matching the pinned `@playwright/test`,
  * forced to linux/amd64 (the tag is multi-arch, and an Apple Silicon Mac would otherwise pick
  * arm64, where text shapes differently).
@@ -53,6 +70,9 @@ export const dockerArgs = ({ root, version, install, playwrightArgs, pm }) => {
     '-v',
     `${volumeName(dir)}:${CONTAINER_ROOT}/${relative(root, dir).split('\\').join('/')}`,
   ])
+
+  const gitDir = externalGitDir(root)
+  if (gitDir) volumes.push('-v', `${gitDir}:${gitDir}:ro`)
 
   const enablePm = ['yarn', 'yarn-berry', 'pnpm'].includes(pm)
     ? '(command -v corepack >/dev/null || npm install --global --force corepack >/dev/null) && corepack enable && '
