@@ -1,0 +1,4 @@
+node_modules
+.visual/
+*.tgz
+.DS_Store

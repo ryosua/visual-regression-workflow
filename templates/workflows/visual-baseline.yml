@@ -1,0 +1,44 @@
+name: Visual Baseline
+
+# Accepts intentional visual changes. Comment `/accept-visuals <sha>` on the pull request (the
+# Visual Regression comment gives you the exact line), or run this workflow by hand. It re-records
+# the captures in the same container that compared them and commits only the PNGs to the branch.
+# https://github.com/{{repo}}
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: string
+      sha:
+        description: Head SHA you reviewed the differences at
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  accept:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request && startsWith(github.event.comment.body, '/accept-visuals'))
+    # On the job, so that the comments that are not commands do not queue behind it.
+    concurrency:
+      group: visual-baseline-${{ github.event.issue.number || inputs.pr }}
+      cancel-in-progress: false
+    uses: {{repo}}/.github/workflows/accept.yml@{{ref}}
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    with:
+      pr: ${{ github.event.issue.number || inputs.pr }}
+      sha: ${{ inputs.sha }}
+    secrets:
+      # Optional. A fine-grained PAT or GitHub App token with contents: write. When set, the
+      # baseline commit triggers all of your pull request checks like any other push.
+      push-token: ${{ secrets.VISUAL_BASELINE_TOKEN }}

@@ -1,0 +1,44 @@
+{
+  "name": "visual-regression-workflow",
+  "version": "0.1.0",
+  "description": "Pixel-exact visual regression tests for any web project. Playwright screenshots, compared on every pull request inside a pinned container, with new baselines accepted by a comment.",
+  "keywords": [
+    "visual-regression",
+    "playwright",
+    "screenshot",
+    "github-actions",
+    "snapshot-testing"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ryosua/visual-regression-workflow.git"
+  },
+  "type": "module",
+  "bin": {
+    "vrw": "bin/vrw.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "bin",
+    "src",
+    "templates"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "peerDependencies": {
+    "@playwright/test": ">=1.45.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0"
+  }
+}

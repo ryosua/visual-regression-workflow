@@ -1,0 +1,394 @@
+name: Accept visual baselines
+
+# Reusable workflow: the only way a baseline changes.
+#
+# Started by a maintainer commenting `/accept-visuals <sha>` on a pull request, or by hand. The SHA
+# ties the acceptance to the diff the maintainer actually looked at: if the branch has moved since,
+# nothing is accepted. The captures are re-recorded in the same pinned container `compare.yml`
+# compares in, and only PNGs under the snapshot folder are committed.
+#
+# The jobs are a security boundary. `record` runs the pull request's code and has a read-only
+# token; `commit` has write access and runs none of it, treating the artifact from `record` as
+# untrusted data that it validates before use. There is no `pull_request_target`.
+
+on:
+  workflow_call:
+    inputs:
+      pr:
+        description: Pull request number.
+        required: true
+        type: string
+      sha:
+        description: Head SHA the differences were reviewed at. Read from the comment when empty.
+        type: string
+        default: ''
+      working-directory:
+        description: Folder holding package.json and the visual config, for monorepos.
+        type: string
+        default: '.'
+      snapshot-dir:
+        description: Baseline folder, relative to working-directory.
+        type: string
+        default: tests/visual/__screenshots__
+      rerun-workflows:
+        description: >-
+          Workflow files to re-run on the commit that accepts the baselines, separated by spaces or
+          newlines. Each needs a `workflow_dispatch` trigger with a `pr` input. Only used without a
+          push-token, since a push made with one triggers them anyway.
+        type: string
+        default: visual-regression.yml
+    secrets:
+      push-token:
+        description: >-
+          Optional token with contents: write. A push made with it triggers your pull request
+          checks; a push made with the default token triggers none, so the compare workflow is
+          re-run by dispatch instead.
+        required: false
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  context:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      head_ref: ${{ steps.pr.outputs.head_ref }}
+      image: ${{ steps.pin.outputs.image }}
+      error: ${{ steps.pr.outputs.error || steps.pin.outputs.error }}
+    steps:
+      - name: Check who asked, and what for
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          INPUT_SHA: ${{ inputs.sha }}
+          EVENT: ${{ github.event_name }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          ACTOR: ${{ github.event.comment.user.login || github.actor }}
+        run: |
+          set -euo pipefail
+          fail() { echo "error=$1" >> "$GITHUB_OUTPUT"; echo "::error::$1"; exit 1; }
+
+          [[ "$PR" =~ ^[0-9]+$ ]] || fail "'$PR' is not a pull request number."
+
+          # Anyone can comment on a public repository. Only people who could push the baselines
+          # themselves may ask for them to be pushed.
+          permission="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" --jq .permission 2>/dev/null || echo none)"
+          case "$permission" in
+            admin|maintain|write) ;;
+            *) fail "@${ACTOR} does not have write access to this repository, so cannot accept baselines." ;;
+          esac
+
+          if [ "$EVENT" = "issue_comment" ]; then
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}/reactions" -f content=eyes --silent || true
+            sha="$(printf '%s' "$COMMENT_BODY" | head -n 1 | sed -nE 's#^/accept-visuals[[:space:]]+([0-9a-fA-F]{7,40})[[:space:]]*$#\1#p' | tr 'A-F' 'a-f')"
+            [ -n "$sha" ] || fail "Say which commit you reviewed: \`/accept-visuals <sha>\`. The Visual Regression comment has the exact line."
+          else
+            sha="$(printf '%s' "$INPUT_SHA" | tr 'A-F' 'a-f')"
+            [[ "$sha" =~ ^[0-9a-f]{7,40}$ ]] || fail "'$INPUT_SHA' is not a commit SHA."
+          fi
+
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" > pr.json
+          state="$(jq -r .state pr.json)"
+          head_sha="$(jq -r .head.sha pr.json)"
+          head_ref="$(jq -r .head.ref pr.json)"
+          head_repo="$(jq -r .head.repo.full_name pr.json)"
+
+          [ "$state" = "open" ] || fail "#${PR} is ${state}. Baselines are only accepted on an open pull request."
+          # Pushing to a fork would need a token that can write to it, which is the problem
+          # `pull_request_target` causes. Move the change to a branch here first.
+          [ "$head_repo" = "$GITHUB_REPOSITORY" ] || fail "#${PR} comes from ${head_repo}. Baselines can only be committed to a branch in ${GITHUB_REPOSITORY}."
+          # The captures being accepted have to be the ones that were reviewed.
+          [[ "$head_sha" == "$sha"* ]] || fail "#${PR} is now at \`${head_sha:0:7}\`, not \`${sha:0:7}\`. Review the comparison at the new head and accept that one."
+
+          printf 'head_sha=%s\nhead_ref=%s\n' "$head_sha" "$head_ref" >> "$GITHUB_OUTPUT"
+
+      - name: Choose the Playwright image
+        id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          path="$(realpath -m --relative-to=. "$DIR/package.json")"
+          gh api "repos/${GITHUB_REPOSITORY}/contents/${path}?ref=${HEAD_SHA}" --jq .content | base64 -d > package.json
+          spec="$(jq -r '.devDependencies["@playwright/test"] // .dependencies["@playwright/test"] // ""' package.json)"
+          if [[ ! "$spec" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            error="@playwright/test must be pinned to an exact version in ${path} (found '${spec:-nothing}')."
+            echo "error=$error" >> "$GITHUB_OUTPUT"
+            echo "::error::$error"
+            exit 1
+          fi
+          echo "image=mcr.microsoft.com/playwright:v${spec}-noble" >> "$GITHUB_OUTPUT"
+
+  record:
+    needs: context
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.context.outputs.image }}
+      options: --ipc=host
+    # Runs pull request code (at the head a maintainer just reviewed). No write access.
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      CI: 'true'
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+      npm_config_cache: ${{ github.workspace }}/.vrw-cache/npm
+      YARN_CACHE_FOLDER: ${{ github.workspace }}/.vrw-cache/yarn
+      npm_config_store_dir: ${{ github.workspace }}/.vrw-cache/pnpm
+    steps:
+      - name: Check out the reviewed head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.context.outputs.head_sha }}
+          persist-credentials: false
+
+      # Restore only. This run belongs to the default branch's cache scope, and a cache written by
+      # pull request code there would be read by every later run.
+      - name: Restore the package cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .vrw-cache
+          key: vrw-${{ needs.context.outputs.image }}-${{ hashFiles('**/package-lock.json', '**/yarn.lock', '**/pnpm-lock.yaml', '**/bun.lock*') }}
+          restore-keys: vrw-${{ needs.context.outputs.image }}-
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          custom="$(node -p 'require("./package.json").visualRegression?.install ?? ""')"
+          if [ -f pnpm-lock.yaml ] || [ -f yarn.lock ] || grep -q '"packageManager"' package.json; then
+            command -v corepack >/dev/null || npm install --global --force corepack
+            corepack enable
+          fi
+          if [ -n "$custom" ]; then cmd="$custom"
+          elif [ -f pnpm-lock.yaml ]; then cmd='pnpm install --frozen-lockfile'
+          elif [ -f bun.lock ] || [ -f bun.lockb ]; then npm install --global bun; cmd='bun install --frozen-lockfile'
+          elif [ -f yarn.lock ] && [ -f .yarnrc.yml ]; then cmd='yarn install --immutable'
+          elif [ -f yarn.lock ]; then cmd='yarn install --frozen-lockfile'
+          else cmd='npm ci'
+          fi
+          echo "$ $cmd"
+          eval "$cmd"
+
+      # Wiped first and re-recorded in full, so a capture removed from the tests does not leave an
+      # orphan PNG behind.
+      - name: Re-record the baselines
+        env:
+          SNAPSHOT_DIR: ${{ inputs.snapshot-dir }}
+        run: |
+          set -euo pipefail
+          rm -rf "$SNAPSHOT_DIR"
+          npm run --silent test:visual -- --update-snapshots=all
+
+      - name: Upload the candidate baselines
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-baselines-pr-${{ inputs.pr }}-${{ needs.context.outputs.head_sha }}
+          path: ${{ inputs.working-directory }}/${{ inputs.snapshot-dir }}
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+
+  commit:
+    needs: [context, record]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: write
+    outputs:
+      changed: ${{ steps.apply.outputs.changed }}
+      new_sha: ${{ steps.push.outputs.sha }}
+      summary: ${{ steps.apply.outputs.summary }}
+    env:
+      HAS_PUSH_TOKEN: ${{ secrets.push-token != '' }}
+      TARGET: ${{ inputs.working-directory }}/${{ inputs.snapshot-dir }}
+    steps:
+      - name: Download the candidate baselines
+        uses: actions/download-artifact@v4
+        with:
+          name: visual-baselines-pr-${{ inputs.pr }}-${{ needs.context.outputs.head_sha }}
+          path: candidate
+
+      # The artifact came out of a job that ran pull request code. It is only ever copied and
+      # committed, never executed, and this makes sure it is what it claims to be: PNGs at plain
+      # relative paths, and nothing else (no `..`, no symlinks out of the tree).
+      - name: Validate the artifact
+        run: |
+          set -euo pipefail
+          bad=0
+          count=0
+          while IFS= read -r -d '' file; do
+            relative="${file#candidate/}"
+            if ! [[ "$relative" =~ ^([A-Za-z0-9_@+-][A-Za-z0-9._@+-]*/)*[A-Za-z0-9_@+-][A-Za-z0-9._@+-]*\.png$ ]]; then
+              echo "::error::Unexpected path in the baseline artifact: $relative"; bad=1; continue
+            fi
+            if [ "$(head -c 8 "$file" | od -An -tx1 | tr -d ' \n')" != "89504e470d0a1a0a" ]; then
+              echo "::error::Not a PNG: $relative"; bad=1; continue
+            fi
+            count=$((count + 1))
+          done < <(find candidate -type f -print0)
+          total="$(find candidate -mindepth 1 ! -type d | wc -l | tr -d ' ')"
+          if [ "$bad" -ne 0 ] || [ "$count" -ne "$total" ]; then
+            echo "::error::Refusing the artifact: $count of $total entries are PNGs at plain paths."
+            exit 1
+          fi
+          echo "Validated $count baseline PNGs."
+
+      - name: Check out the pull request branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.context.outputs.head_ref }}
+          path: repo
+          # Kept, because the commit is pushed from here. Nothing in this checkout is run.
+          persist-credentials: true
+          token: ${{ secrets.push-token || github.token }}
+
+      - name: Apply the candidate baselines
+        id: apply
+        env:
+          EXPECTED_SHA: ${{ needs.context.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          cd repo
+          # Checked again: recording takes minutes, and a push meanwhile would make these captures
+          # describe a commit that is no longer the head.
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "::error::The branch moved to ${actual:0:7} while the baselines were being recorded. Review the new head and accept that."
+            exit 1
+          fi
+
+          target="$(realpath -m --relative-to=. "$TARGET")"
+          case "$target" in ''|.|..|../*|/*|.git|.git/*|.github|.github/*)
+            echo "::error::Refusing to write baselines to '$target'."; exit 1 ;;
+          esac
+
+          rm -rf "$target"
+          mkdir -p "$target"
+          cp -R ../candidate/. "$target/"
+          git add -A -- "$target"
+
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "The re-recorded captures are identical to the committed baselines."
+            exit 0
+          fi
+
+          # The last point anything else could have crept in.
+          if git diff --cached --name-only | grep -v -E "^${target//./\\.}/.+\.png$"; then
+            echo "::error::Refusing to commit: the staged changes are not all baseline PNGs."
+            exit 1
+          fi
+
+          {
+            echo "changed=true"
+            echo 'summary<<VRW_EOF'
+            git diff --cached --name-status | sed -E 's#^A\t#- added `#; s#^M\t#- changed `#; s#^D\t#- removed `#; s#$#`#' | awk 'NR <= 40'
+            echo 'VRW_EOF'
+          } >> "$GITHUB_OUTPUT"
+          git diff --cached --name-status
+
+      - name: Commit and push
+        id: push
+        if: steps.apply.outputs.changed == 'true'
+        env:
+          HEAD_REF: ${{ needs.context.outputs.head_ref }}
+          REVIEWED: ${{ needs.context.outputs.head_sha }}
+          IMAGE: ${{ needs.context.outputs.image }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ACTOR: ${{ github.event.comment.user.login || github.actor }}
+        run: |
+          set -euo pipefail
+          cd repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet \
+            -m "test: accept visual baselines reviewed at ${REVIEWED:0:7}" \
+            -m "Accepted by @${ACTOR}. Recorded in ${IMAGE} by ${RUN_URL}."
+          git push origin "HEAD:refs/heads/${HEAD_REF}"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # A push made with the default token starts no workflows, so the new head would otherwise
+      # never be compared. `workflow_dispatch` is one of the events that token may still start.
+      - name: Re-run checks on the new head
+        if: steps.apply.outputs.changed == 'true' && env.HAS_PUSH_TOKEN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_REF: ${{ needs.context.outputs.head_ref }}
+          WORKFLOWS: ${{ inputs.rerun-workflows }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          for workflow in $WORKFLOWS; do
+            gh workflow run "$workflow" --ref "$HEAD_REF" -f pr="$PR"
+            echo "Dispatched $workflow on $HEAD_REF."
+          done
+
+  report:
+    needs: [context, record, commit]
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Update the pull request comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MARKER: '<!-- visual-regression-workflow:accept -->'
+          PR: ${{ inputs.pr }}
+          CONTEXT_ERROR: ${{ needs.context.outputs.error }}
+          CONTEXT_RESULT: ${{ needs.context.result }}
+          RECORD_RESULT: ${{ needs.record.result }}
+          COMMIT_RESULT: ${{ needs.commit.result }}
+          CHANGED: ${{ needs.commit.outputs.changed }}
+          NEW_SHA: ${{ needs.commit.outputs.new_sha }}
+          SUMMARY: ${{ needs.commit.outputs.summary }}
+          REVIEWED: ${{ needs.context.outputs.head_sha }}
+          HAS_PUSH_TOKEN: ${{ secrets.push-token != '' }}
+          RERUN: ${{ inputs.rerun-workflows }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ ]] || exit 0
+
+          compose() {
+            if [ "$CONTEXT_RESULT" != "success" ]; then
+              printf '### Visual baselines: not accepted\n\n%s\n\n[Workflow run](%s)\n' "${CONTEXT_ERROR:-The request could not be checked.}" "$RUN_URL"
+            elif [ "$RECORD_RESULT" != "success" ]; then
+              printf '### Visual baselines: not accepted\n\nRe-recording the captures at `%s` failed, so nothing was committed. A test that fails for a reason other than a screenshot mismatch stops the recording; the run log says which.\n\n[Workflow run](%s)\n' "${REVIEWED:0:7}" "$RUN_URL"
+            elif [ "$COMMIT_RESULT" != "success" ]; then
+              printf '### Visual baselines: not accepted\n\nThe captures were recorded but not committed. Most likely the branch moved while they were being recorded; the run log says why.\n\n[Workflow run](%s)\n' "$RUN_URL"
+            elif [ "$CHANGED" != "true" ]; then
+              printf '### Visual baselines: nothing to accept\n\nRe-recording at `%s` produced the committed baselines exactly, so nothing was committed.\n\n[Workflow run](%s)\n' "${REVIEWED:0:7}" "$RUN_URL"
+            else
+              if [ "$HAS_PUSH_TOKEN" = "true" ]; then
+                rerun="Your pull request checks run on the new commit as usual."
+              else
+                rerun="Re-running on the new commit: \`${RERUN}\`. Other checks do not run on a commit pushed by the default token; list them in \`rerun-workflows\`, or set a \`VISUAL_BASELINE_TOKEN\` secret."
+              fi
+              printf '### Visual baselines: accepted\n\nThe captures reviewed at `%s` are now the baselines, in `%s`:\n\n%s\n\n%s\n\n[Workflow run](%s)\n' \
+                "${REVIEWED:0:7}" "${NEW_SHA:0:7}" "$SUMMARY" "$rerun" "$RUN_URL"
+            fi
+          }
+
+          body="$(printf '%s\n%s' "$MARKER" "$(compose)")"
+          existing="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --paginate \
+            --jq ".[] | select(.body | startswith(\"$MARKER\")) | .id" | sed -n 1p)"
+          if [ -n "$existing" ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" -f "body=${body}" --silent
+          else
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" -f "body=${body}" --silent
+          fi
