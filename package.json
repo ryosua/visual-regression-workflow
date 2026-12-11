@@ -1,6 +1,6 @@
 {
   "name": "visual-regression-workflow",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Pixel-exact visual regression tests for any web project. Playwright screenshots, compared on every pull request inside a pinned container, with new baselines accepted by a comment.",
   "keywords": [
     "visual-regression",
@@ -36,7 +36,7 @@
     "test": "node --test"
   },
   "peerDependencies": {
-    "@playwright/test": ">=1.45.0"
+    "@playwright/test": ">=1.51.0"
   },
   "devDependencies": {
     "@playwright/test": "1.66.0"

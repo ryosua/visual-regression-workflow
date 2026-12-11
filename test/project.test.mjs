@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { assertCanRecordBaselines } from '../src/config.mjs'
-import { dockerArgs } from '../src/docker.mjs'
+import { dockerArgs, externalGitDir } from '../src/docker.mjs'
 import { nameFromPath } from '../src/harness.mjs'
 import { detectServeCommand, init } from '../src/init.mjs'
 import { detectPackageManager, installCommand, pinnedPlaywrightVersion } from '../src/project.mjs'
@@ -110,4 +110,15 @@ test('init scaffolds a project without overwriting anything', () => {
 
   // Idempotent.
   assert.deepEqual(init(dir, { log: () => {} }).created, [])
+})
+
+test('mounts the git directory of a worktree so git works in the container', () => {
+  const main = project({ '.git/worktrees/wt/commondir': '../..\n', '.git/HEAD': 'ref: refs/heads/main' })
+  const worktree = project({ 'package.json': {} })
+  writeFileSync(join(worktree, '.git'), `gitdir: ${join(main, '.git/worktrees/wt')}\n`)
+
+  assert.equal(externalGitDir(worktree), join(main, '.git'))
+  assert.equal(externalGitDir(project({ '.git/HEAD': 'x' })), undefined)
+  const args = dockerArgs({ root: worktree, version: '1.66.0', install: 'npm ci', pm: 'npm', playwrightArgs: [] })
+  assert.ok(args.includes(`${join(main, '.git')}:${join(main, '.git')}:ro`))
 })

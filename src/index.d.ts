@@ -30,6 +30,7 @@ export declare const RESULTS_DIR: string
 export declare const REPORT_DIR: string
 export declare const SUMMARY_FILE: string
 export declare const DEFAULT_CLOCK: string
+export declare const DEFAULT_LOADING_SELECTOR: string
 
 export declare function defineVisualConfig(options?: VisualConfigOptions): PlaywrightTestConfig
 export declare function canRecordBaselines(context?: {
@@ -66,6 +67,8 @@ export interface CaptureOptions {
   mask?: string[]
   /** Runs before navigation: the place for `page.route` mocks. */
   setup?: (page: Page) => Promise<void> | void
+  /** Passed to `settle` for this capture, e.g. `{ loadingSelector: '.skeleton' }`. */
+  settle?: SettleOptions
   /** Runs after the page has settled, right before the capture. */
   beforeCapture?: (page: Page) => Promise<void> | void
 }
@@ -77,8 +80,16 @@ export interface PageCapture extends CaptureOptions {
 }
 
 export declare function screenshotPages(pages: Array<string | PageCapture>, defaults?: CaptureOptions): void
-export declare function settle(page: Page, options?: { timeout?: number }): Promise<void>
-export declare function gotoAndSettle(page: Page, path: string, options?: { timeout?: number }): Promise<void>
+export interface SettleOptions {
+  /** Per wait, in ms. Default 15000. */
+  timeout?: number
+  /** Elements that mean "still loading"; settle waits for them to disappear. `false` skips the wait. */
+  loadingSelector?: string | false
+}
+
+export declare function settle(page: Page, options?: SettleOptions): Promise<void>
+export declare function gotoAndSettle(page: Page, path: string, options?: SettleOptions): Promise<void>
+export declare function trackRequests(page: Page): void
 export declare function waitUntilStill(locator: Locator, options?: { frames?: number; timeout?: number }): Promise<void>
 export declare function hideEverythingAbove(locator: Locator): Promise<void>
 export declare function blockThirdPartyRequests(page: Page, allowedOrigins: string[]): Promise<void>

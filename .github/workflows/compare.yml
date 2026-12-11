@@ -115,7 +115,7 @@ jobs:
       - name: Detect changes that cannot affect a capture
         id: changes
         if: github.event_name == 'pull_request'
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v4
         with:
           predicate-quantifier: every
           filters: ${{ steps.filter.outputs.filters }}
@@ -147,8 +147,11 @@ jobs:
     # Runs pull request code. Read access and nothing more.
     permissions:
       contents: read
+    # Job-level `defaults.run` replaces the workflow-level one rather than merging with it, so the
+    # shell is repeated here. Without it a container step runs in `sh`, which has no pipefail.
     defaults:
       run:
+        shell: bash
         working-directory: ${{ inputs.working-directory }}
     env:
       CI: 'true'
@@ -162,13 +165,13 @@ jobs:
       report_url: ${{ steps.upload.outputs.artifact-url }}
     steps:
       - name: Check out the pull request head
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.context.outputs.head_sha }}
           persist-credentials: false
 
       - name: Restore the package cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .vrw-cache
           key: vrw-${{ needs.context.outputs.image }}-${{ hashFiles('**/package-lock.json', '**/yarn.lock', '**/pnpm-lock.yaml', '**/bun.lock*') }}
@@ -232,7 +235,7 @@ jobs:
       - name: Upload expected, actual and diff
         id: upload
         if: always() && steps.compare.outputs.verdict == 'diff'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: visual-report-pr-${{ inputs.pr }}-${{ needs.context.outputs.head_sha }}
           path: ${{ inputs.working-directory }}/.visual/report

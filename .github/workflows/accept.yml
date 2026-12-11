@@ -139,8 +139,11 @@ jobs:
     # Runs pull request code (at the head a maintainer just reviewed). No write access.
     permissions:
       contents: read
+    # Job-level `defaults.run` replaces the workflow-level one rather than merging with it, so the
+    # shell is repeated here. Without it a container step runs in `sh`, which has no pipefail.
     defaults:
       run:
+        shell: bash
         working-directory: ${{ inputs.working-directory }}
     env:
       CI: 'true'
@@ -150,7 +153,7 @@ jobs:
       npm_config_store_dir: ${{ github.workspace }}/.vrw-cache/pnpm
     steps:
       - name: Check out the reviewed head
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.context.outputs.head_sha }}
           persist-credentials: false
@@ -158,7 +161,7 @@ jobs:
       # Restore only. This run belongs to the default branch's cache scope, and a cache written by
       # pull request code there would be read by every later run.
       - name: Restore the package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .vrw-cache
           key: vrw-${{ needs.context.outputs.image }}-${{ hashFiles('**/package-lock.json', '**/yarn.lock', '**/pnpm-lock.yaml', '**/bun.lock*') }}
@@ -193,7 +196,7 @@ jobs:
           npm run --silent test:visual -- --update-snapshots=all
 
       - name: Upload the candidate baselines
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: visual-baselines-pr-${{ inputs.pr }}-${{ needs.context.outputs.head_sha }}
           path: ${{ inputs.working-directory }}/${{ inputs.snapshot-dir }}
@@ -216,7 +219,7 @@ jobs:
       TARGET: ${{ inputs.working-directory }}/${{ inputs.snapshot-dir }}
     steps:
       - name: Download the candidate baselines
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: visual-baselines-pr-${{ inputs.pr }}-${{ needs.context.outputs.head_sha }}
           path: candidate
@@ -247,7 +250,7 @@ jobs:
           echo "Validated $count baseline PNGs."
 
       - name: Check out the pull request branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.context.outputs.head_ref }}
           path: repo

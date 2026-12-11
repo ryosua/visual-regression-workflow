@@ -135,8 +135,19 @@ platform its own set, and those drift apart silently. Here there is one:
 
 **Deterministic pages.** The `test` this package exports blocks every request that leaves your
 site's origin (analytics, fonts from a CDN unless allowed, third-party embeds), freezes `Date`, and
-seeds `Math.random`. `settle()` waits for data, fonts and every image (lazy ones too), then for the
-page to stop changing, before Playwright waits for two identical frames.
+seeds `Math.random`. `settle()` then waits for:
+
+- the page's own requests to finish (it tracks them from before navigation; polling is fine, as
+  long as there are quiet gaps between requests),
+- fonts and every image, lazy ones too,
+- loading indicators to disappear (`[aria-busy="true"]` and indeterminate `role="progressbar"`
+  spinners, the ARIA that MUI, Chakra, Radix and most libraries emit),
+- the page to stop changing.
+
+Playwright then waits for two identical frames before comparing. A CSS-animated spinner doesn't
+change the DOM, so without the request and spinner checks a slow API gets captured as a loading
+state. If requests or spinners never settle, `settle()` fails and names what it was waiting on,
+rather than recording a baseline of a half-loaded page.
 
 ### Security
 
@@ -181,10 +192,10 @@ Files must end in `.visual.ts` (or `.js`/`.mjs`), so Vitest and Jest leave them 
 
 | Export                             | What it does                                                                         |
 | ---------------------------------- | ------------------------------------------------------------------------------------ |
-| `screenshotPages(pages, options?)` | One full-page capture per path. Entries can be `{ path, name, mask, setup, beforeCapture, fullPage }`. |
+| `screenshotPages(pages, options?)` | One full-page capture per path. Entries can be `{ path, name, mask, setup, beforeCapture, fullPage, settle }`. |
 | `test`, `expect`                   | Playwright's, plus fixtures `frozenTime`, `allowedOrigins`, `randomSeed` (set with `test.use`; `false` turns one off). |
 | `gotoAndSettle(page, path)`        | Navigate, then `settle`.                                                             |
-| `settle(page)`                     | Wait for network, fonts, images and a still page; scroll to the top.                 |
+| `settle(page, options?)`           | Wait for requests, fonts, images, loading indicators and a still page; scroll to the top. Options: `timeout`, `loadingSelector` (`false` to skip). |
 | `waitUntilStill(locator)`          | Wait until an element stops changing (charts, maps, transitions).                    |
 | `hideEverythingAbove(locator)`     | Stops an element capture from shifting when content above it changes height.         |
 
