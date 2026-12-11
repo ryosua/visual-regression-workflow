@@ -1,0 +1,31 @@
+name: Visual Regression
+
+# Compares every pull request against the committed baselines in a pinned Playwright container.
+# A mismatch stays red until the code is fixed or the new captures are accepted with a comment.
+# https://github.com/{{repo}}
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  # Lets the baseline workflow re-run this check on the commit it pushes.
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: string
+
+concurrency:
+  group: visual-regression-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  visual:
+    uses: {{repo}}/.github/workflows/compare.yml@{{ref}}
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      pr: ${{ github.event.pull_request.number || inputs.pr }}

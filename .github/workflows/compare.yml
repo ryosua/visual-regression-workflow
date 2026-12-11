@@ -1,0 +1,331 @@
+name: Compare visual baselines
+
+# Reusable workflow: compares a pull request's captures against its committed baselines.
+#
+# The comparison runs inside the official Playwright image for the exact `@playwright/test` version
+# the pull request pins, on an x86_64 runner, which is the same environment `accept.yml` records
+# baselines in. A mismatch is a real failure. Nothing here ever writes a baseline: a check that
+# re-records on every push accepts a regression before anyone has looked at it.
+#
+# Three jobs, split by privilege. `context` and `report` hold the API access and run none of the
+# pull request's code; `compare` runs it with a read-only token.
+
+on:
+  workflow_call:
+    inputs:
+      pr:
+        description: Pull request number.
+        required: true
+        type: string
+      working-directory:
+        description: Folder holding package.json and the visual config, for monorepos.
+        type: string
+        default: '.'
+      ignore-paths:
+        description: >-
+          Newline-separated globs for files that cannot change a capture. A pull request that only
+          touches these skips the comparison.
+        type: string
+        default: |
+          **/*.md
+          docs/**
+          LICENSE
+          .github/ISSUE_TEMPLATE/**
+      retention-days:
+        description: Days to keep the expected/actual/diff report of a failed comparison.
+        type: number
+        default: 7
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  context:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      from_fork: ${{ steps.pr.outputs.from_fork }}
+      image: ${{ steps.pin.outputs.image }}
+      run: ${{ steps.decide.outputs.run }}
+      skip_reason: ${{ steps.decide.outputs.skip_reason }}
+      pin_error: ${{ steps.pin.outputs.error }}
+    steps:
+      - name: Resolve the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ ]] || { echo "::error::'$PR' is not a pull request number."; exit 1; }
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" > pr.json
+          {
+            echo "head_sha=$(jq -r .head.sha pr.json)"
+            echo "draft=$(jq -r .draft pr.json)"
+            echo "from_fork=$(jq -r '.head.repo.full_name != env.GITHUB_REPOSITORY' pr.json)"
+          } >> "$GITHUB_OUTPUT"
+
+      # The image is derived from the version the branch pins rather than written into a workflow,
+      # so the two can never drift apart, and a Playwright upgrade on a branch is compared in the
+      # upgraded browser (and shows up as the re-baseline it is).
+      - name: Choose the Playwright image
+        id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          path="$(realpath -m --relative-to=. "$DIR/package.json")"
+          gh api "repos/${GITHUB_REPOSITORY}/contents/${path}?ref=${HEAD_SHA}" --jq .content | base64 -d > package.json
+          spec="$(jq -r '.devDependencies["@playwright/test"] // .dependencies["@playwright/test"] // ""' package.json)"
+          if [[ ! "$spec" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            error="@playwright/test must be pinned to an exact version in ${path} (found '${spec:-nothing}'). The container image is chosen from it."
+            echo "error=$error" >> "$GITHUB_OUTPUT"
+            echo "::error::$error"
+            exit 1
+          fi
+          echo "image=mcr.microsoft.com/playwright:v${spec}-noble" >> "$GITHUB_OUTPUT"
+
+      # Exclusions rather than an allowlist: a pattern missing from an exclusion list costs one
+      # redundant run, where one missing from an allowlist silently skips a real check.
+      - name: Build the path filter
+        id: filter
+        if: github.event_name == 'pull_request'
+        env:
+          IGNORE: ${{ inputs.ignore-paths }}
+        run: |
+          set -euo pipefail
+          {
+            echo 'filters<<VRW_EOF'
+            echo 'code:'
+            while IFS= read -r line; do
+              line="$(echo "$line" | xargs)"
+              [ -n "$line" ] && printf "  - '!%s'\n" "$line"
+            done <<< "$IGNORE"
+            echo 'VRW_EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Detect changes that cannot affect a capture
+        id: changes
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@v3
+        with:
+          predicate-quantifier: every
+          filters: ${{ steps.filter.outputs.filters }}
+
+      # Decided in shell: `${{ a && b || c }}` treats an empty string as false, which turns "ran,
+      # no skip reason" into a skip.
+      - name: Decide whether to compare
+        id: decide
+        env:
+          DRAFT: ${{ steps.pr.outputs.draft }}
+          CODE: ${{ steps.changes.outputs.code }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$DRAFT" = "true" ]; then run=false; reason=draft
+          elif [ "$EVENT" != "pull_request" ] || [ "$CODE" = "true" ]; then run=true; reason=
+          else run=false; reason=unaffected
+          fi
+          printf 'run=%s\nskip_reason=%s\n' "$run" "$reason" >> "$GITHUB_OUTPUT"
+
+  compare:
+    needs: context
+    if: needs.context.outputs.run == 'true'
+    # x86_64. The image tag is multi-arch, and text shapes differently on arm64.
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.context.outputs.image }}
+      options: --ipc=host
+    # Runs pull request code. Read access and nothing more.
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      CI: 'true'
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+      npm_config_cache: ${{ github.workspace }}/.vrw-cache/npm
+      YARN_CACHE_FOLDER: ${{ github.workspace }}/.vrw-cache/yarn
+      npm_config_store_dir: ${{ github.workspace }}/.vrw-cache/pnpm
+    outputs:
+      verdict: ${{ steps.compare.outputs.verdict }}
+      failures: ${{ steps.compare.outputs.failures }}
+      report_url: ${{ steps.upload.outputs.artifact-url }}
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.context.outputs.head_sha }}
+          persist-credentials: false
+
+      - name: Restore the package cache
+        uses: actions/cache@v4
+        with:
+          path: .vrw-cache
+          key: vrw-${{ needs.context.outputs.image }}-${{ hashFiles('**/package-lock.json', '**/yarn.lock', '**/pnpm-lock.yaml', '**/bun.lock*') }}
+          restore-keys: vrw-${{ needs.context.outputs.image }}-
+
+      # The browsers are already in the image, so Playwright's postinstall downloads nothing.
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          custom="$(node -p 'require("./package.json").visualRegression?.install ?? ""')"
+          if [ -f pnpm-lock.yaml ] || [ -f yarn.lock ] || grep -q '"packageManager"' package.json; then
+            command -v corepack >/dev/null || npm install --global --force corepack
+            corepack enable
+          fi
+          if [ -n "$custom" ]; then cmd="$custom"
+          elif [ -f pnpm-lock.yaml ]; then cmd='pnpm install --frozen-lockfile'
+          elif [ -f bun.lock ] || [ -f bun.lockb ]; then npm install --global bun; cmd='bun install --frozen-lockfile'
+          elif [ -f yarn.lock ] && [ -f .yarnrc.yml ]; then cmd='yarn install --immutable'
+          elif [ -f yarn.lock ]; then cmd='yarn install --frozen-lockfile'
+          else cmd='npm ci'
+          fi
+          echo "$ $cmd"
+          eval "$cmd"
+
+      - name: Compare against the committed baselines
+        id: compare
+        run: |
+          set +e
+          npm run --silent test:visual
+          code=$?
+          set -euo pipefail
+
+          # The exit code cannot tell "a capture did not match" from "the harness never ran", and
+          # they want opposite things from a reviewer. The JSON summary can: it only counts failed
+          # tests if the tests ran.
+          verdict="infra"
+          if [ "$code" -eq 0 ]; then
+            verdict="pass"
+          elif [ -f .visual/summary.json ] &&
+            node -e 'const s = require("./.visual/summary.json"); process.exit(s.stats.unexpected > 0 && !(s.errors || []).length ? 0 : 1)'; then
+            verdict="diff"
+          fi
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+          echo "Visual comparison exited $code: $verdict."
+
+          if [ "$verdict" = diff ]; then
+            {
+              echo 'failures<<VRW_EOF'
+              node -e '
+                const s = require("./.visual/summary.json")
+                const walk = (suite) => [...(suite.specs || []), ...(suite.suites || []).flatMap(walk)]
+                const lines = s.suites.flatMap(walk).flatMap((spec) =>
+                  spec.tests.filter((t) => t.status === "unexpected")
+                    .map((t) => `- \`${t.projectName}\` ${spec.title}`))
+                console.log(lines.slice(0, 30).join("\n") + (lines.length > 30 ? `\n- …and ${lines.length - 30} more` : ""))
+              '
+              echo 'VRW_EOF'
+            } | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload expected, actual and diff
+        id: upload
+        if: always() && steps.compare.outputs.verdict == 'diff'
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-report-pr-${{ inputs.pr }}-${{ needs.context.outputs.head_sha }}
+          path: ${{ inputs.working-directory }}/.visual/report
+          retention-days: ${{ inputs.retention-days }}
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Fail on a mismatch
+        if: steps.compare.outputs.verdict != 'pass'
+        run: |
+          echo "::error::Visual comparison finished with '${{ steps.compare.outputs.verdict }}'."
+          exit 1
+
+  report:
+    needs: [context, compare]
+    if: always() && needs.context.result != 'cancelled' && needs.compare.result != 'cancelled'
+    runs-on: ubuntu-24.04
+    # The only job with write access, and it runs no pull request code: it writes one comment.
+    # A fork's pull request gets a read-only token whatever is asked for, hence continue-on-error.
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Update the pull request comment
+        continue-on-error: ${{ needs.context.outputs.from_fork != 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MARKER: '<!-- visual-regression-workflow:compare -->'
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ needs.context.outputs.head_sha }}
+          FROM_FORK: ${{ needs.context.outputs.from_fork }}
+          CONTEXT_RESULT: ${{ needs.context.result }}
+          PIN_ERROR: ${{ needs.context.outputs.pin_error }}
+          SKIP_REASON: ${{ needs.context.outputs.skip_reason }}
+          COMPARE_RESULT: ${{ needs.compare.result }}
+          VERDICT: ${{ needs.compare.outputs.verdict }}
+          FAILURES: ${{ needs.compare.outputs.failures }}
+          REPORT_URL: ${{ needs.compare.outputs.report_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          short="${HEAD_SHA:0:7}"
+          report="${REPORT_URL:-${RUN_URL}#artifacts}"
+
+          compose() {
+            if [ "$CONTEXT_RESULT" != "success" ]; then
+              if [ -n "$PIN_ERROR" ]; then
+                printf '### Visual regression: not set up\n\n%s\n\n[Workflow run](%s)\n' "$PIN_ERROR" "$RUN_URL"
+              else
+                printf '### Visual regression: could not run\n\nThe check failed before comparing anything.\n\n[Workflow run](%s)\n' "$RUN_URL"
+              fi
+              return
+            fi
+            case "$SKIP_REASON" in
+              draft)
+                printf '### Visual regression: waiting\n\nThis pull request is a draft. Mark it ready for review and the comparison runs.\n'
+                return ;;
+              unaffected)
+                printf '### Visual regression: skipped\n\nNothing in `%s` can change a capture (only ignored paths changed).\n' "$short"
+                return ;;
+            esac
+
+            if [ "$COMPARE_RESULT" = "success" ]; then
+              printf '### Visual regression: passed\n\nEvery capture matches its baseline at `%s`.\n\n[Workflow run](%s)\n' "$short" "$RUN_URL"
+            elif [ "$VERDICT" = "diff" ]; then
+              if [ "$FROM_FORK" = "true" ]; then
+                accept="This pull request comes from a fork, so its baselines cannot be committed from here. A maintainer can push the change to a branch in this repository and accept it there."
+              else
+                accept="If every change is intentional, accept them by commenting:"$'\n\n'"\`\`\`"$'\n'"/accept-visuals ${short}"$'\n'"\`\`\`"$'\n\n'"That re-records the captures in this same environment and commits only the PNGs to the branch."
+              fi
+              cat <<EOF
+          ### Visual regression: differences found
+
+          These captures no longer match their baselines at \`$short\`:
+
+          $FAILURES
+
+          **[Download the report]($report)**, unzip it and open \`index.html\` to compare expected, actual and diff (with a slider). Look before accepting: a capture that changed when it should not have is what this check is for.
+
+          $accept
+
+          [Workflow run]($RUN_URL)
+          EOF
+            else
+              printf '### Visual regression: could not run\n\nThe harness failed before comparing anything at `%s`, so nothing was checked. This is a setup or infrastructure failure, not a visual difference.\n\n[Workflow run](%s)\n' "$short" "$RUN_URL"
+            fi
+          }
+
+          # One comment, edited in place, so a long-running pull request is not buried in them.
+          body="$(printf '%s\n%s' "$MARKER" "$(compose)")"
+          existing="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --paginate \
+            --jq ".[] | select(.body | startswith(\"$MARKER\")) | .id" | sed -n 1p)"
+          if [ -n "$existing" ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" -f "body=${body}" --silent
+          else
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" -f "body=${body}" --silent
+          fi
