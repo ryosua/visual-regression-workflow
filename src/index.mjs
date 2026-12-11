@@ -10,6 +10,7 @@ export {
 export {
   blockThirdPartyRequests,
   DEFAULT_CLOCK,
+  DEFAULT_LOADING_SELECTOR,
   expect,
   gotoAndSettle,
   hideEverythingAbove,
@@ -18,5 +19,6 @@ export {
   seedRandom,
   settle,
   test,
+  trackRequests,
   waitUntilStill,
 } from './harness.mjs'
