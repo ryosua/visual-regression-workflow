@@ -30,8 +30,11 @@ on:
         description: Baseline folder, relative to working-directory.
         type: string
         default: tests/visual/__screenshots__
-      compare-workflow:
-        description: File name of the workflow that calls compare.yml, re-run on the new commit.
+      rerun-workflows:
+        description: >-
+          Workflow files to re-run on the commit that accepts the baselines, separated by spaces or
+          newlines. Each needs a `workflow_dispatch` trigger with a `pr` input. Only used without a
+          push-token, since a push made with one triggers them anyway.
         type: string
         default: visual-regression.yml
     secrets:
@@ -319,15 +322,20 @@ jobs:
 
       # A push made with the default token starts no workflows, so the new head would otherwise
       # never be compared. `workflow_dispatch` is one of the events that token may still start.
-      - name: Compare the new head
+      - name: Re-run checks on the new head
         if: steps.apply.outputs.changed == 'true' && env.HAS_PUSH_TOKEN != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           HEAD_REF: ${{ needs.context.outputs.head_ref }}
-          WORKFLOW: ${{ inputs.compare-workflow }}
+          WORKFLOWS: ${{ inputs.rerun-workflows }}
           PR: ${{ inputs.pr }}
-        run: gh workflow run "$WORKFLOW" --ref "$HEAD_REF" -f pr="$PR"
+        run: |
+          set -euo pipefail
+          for workflow in $WORKFLOWS; do
+            gh workflow run "$workflow" --ref "$HEAD_REF" -f pr="$PR"
+            echo "Dispatched $workflow on $HEAD_REF."
+          done
 
   report:
     needs: [context, record, commit]
@@ -350,6 +358,7 @@ jobs:
           SUMMARY: ${{ needs.commit.outputs.summary }}
           REVIEWED: ${{ needs.context.outputs.head_sha }}
           HAS_PUSH_TOKEN: ${{ secrets.push-token != '' }}
+          RERUN: ${{ inputs.rerun-workflows }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -368,7 +377,7 @@ jobs:
               if [ "$HAS_PUSH_TOKEN" = "true" ]; then
                 rerun="Your pull request checks run on the new commit as usual."
               else
-                rerun="The visual comparison is running again on the new commit. Other checks do not re-run on a commit pushed by the default token; push again, or set a \`VISUAL_BASELINE_TOKEN\` secret so they do."
+                rerun="Re-running on the new commit: \`${RERUN}\`. Other checks do not run on a commit pushed by the default token; list them in \`rerun-workflows\`, or set a \`VISUAL_BASELINE_TOKEN\` secret."
               fi
               printf '### Visual baselines: accepted\n\nThe captures reviewed at `%s` are now the baselines, in `%s`:\n\n%s\n\n%s\n\n[Workflow run](%s)\n' \
                 "${REVIEWED:0:7}" "${NEW_SHA:0:7}" "$SUMMARY" "$rerun" "$RUN_URL"

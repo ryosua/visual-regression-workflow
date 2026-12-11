@@ -230,11 +230,12 @@ servers.
 | `ignore-paths`      | compare   | `**/*.md`, `docs/**`, …                | Changes that skip the comparison                   |
 | `retention-days`    | compare   | `7`                                    | How long a failed run's report is kept             |
 | `snapshot-dir`      | accept    | `tests/visual/__screenshots__`         | Change it if you change `testDir`                  |
-| `compare-workflow`  | accept    | `visual-regression.yml`                | Re-run on the commit that accepts baselines        |
+| `rerun-workflows`   | accept    | `visual-regression.yml`                | Workflows re-run on the commit that accepts baselines (each needs `workflow_dispatch` with a `pr` input) |
 
 **`VISUAL_BASELINE_TOKEN`** (optional secret): a commit pushed with the default `GITHUB_TOKEN` does
-not trigger other workflows. Without this secret, the accept workflow re-runs the visual check
-itself, but your other checks will not run on that commit until the next push. With a
+not trigger other workflows. Without this secret, the accept workflow dispatches the ones listed
+in `rerun-workflows` (the visual check by default); add your other required checks there, each
+with a `workflow_dispatch` trigger taking a `pr` input. With a
 fine-grained PAT or GitHub App token that has `contents: write`, the commit triggers everything
 like a normal push.
 
