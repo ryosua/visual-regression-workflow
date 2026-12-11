@@ -1,5 +1,18 @@
 # visual-regression-workflow
 
+> [!WARNING]
+> ⚠️ **Experimental.** This is being tested on real projects and is not yet published to npm.
+> The API, the workflow inputs and the CLI may change without notice. Not recommended for
+> production use yet.
+>
+> To try it before release, install it from GitHub, pinned to a commit, and point the two
+> workflow files at that same commit instead of `@v0`:
+>
+> ```bash
+> npm install --save-dev --save-exact "git+https://github.com/ryosua/visual-regression-workflow.git#<commit>"
+> npx vrw init
+> ```
+
 Pixel-exact visual regression tests for any web project, in one command.
 
 - **Playwright screenshots** of your built site, at desktop and phone widths.
