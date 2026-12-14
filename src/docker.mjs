@@ -78,7 +78,9 @@ export const dockerArgs = ({ root, version, install, playwrightArgs, pm }) => {
     ? '(command -v corepack >/dev/null || npm install --global --force corepack >/dev/null) && corepack enable && '
     : ''
   const quoted = playwrightArgs.map((arg) => `'${arg.replace(/'/g, `'\\''`)}'`).join(' ')
-  const script = `${enablePm}${install} && npm run --silent test:visual -- ${quoted}`
+  // Yarn 1's cached git clones fail `git fetch --tags` once a tag they hold has moved.
+  const dropGitClones = 'rm -rf /root/.cache/yarn/v*/.tmp && '
+  const script = `${dropGitClones}${enablePm}${install} && npm run --silent test:visual -- ${quoted}`
 
   return [
     'run',

@@ -181,6 +181,10 @@ jobs:
       - name: Install dependencies
         run: |
           set -euo pipefail
+          # Yarn 1 keeps git dependencies as clones in the cache and runs `git fetch --tags` on
+          # them, which fails once a tag it already has (such as a moving `v0`) has moved. The
+          # packages themselves stay cached; only those clones are dropped.
+          rm -rf "$YARN_CACHE_FOLDER"/v*/.tmp
           custom="$(node -p 'require("./package.json").visualRegression?.install ?? ""')"
           if [ -f pnpm-lock.yaml ] || [ -f yarn.lock ] || grep -q '"packageManager"' package.json; then
             command -v corepack >/dev/null || npm install --global --force corepack

@@ -65,6 +65,7 @@ test('docker runs the pinned image on amd64 and shadows every node_modules', () 
   assert.ok(args.some((arg) => arg.endsWith(':/work/node_modules')))
   assert.ok(args.some((arg) => arg.endsWith(':/work/server/node_modules')))
   assert.match(args.at(-1), /npm ci && npm run --silent test:visual -- '--update-snapshots=all'$/)
+  assert.match(args.at(-1), /^rm -rf \/root\/\.cache\/yarn\/v\*\/\.tmp && /)
 })
 
 test('serves built files the way static hosts do', () => {
